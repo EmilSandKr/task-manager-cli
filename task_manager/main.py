@@ -9,6 +9,7 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich import box
+from rich.markup import escape  # to safely show user text in Rich
 
 DATA_FILE = Path("tasks.json")
 console = Console()
@@ -23,6 +24,10 @@ class Task:
     due_date: Optional[str] = None
     # "low", "medium", or "high"
     priority: str = "medium"
+    # Free-text notes from the user
+    notes: Optional[str] = None
+    # Category / tag (e.g. Work, Personal, School)
+    category: Optional[str] = None
 
 
 class TaskManager:
@@ -38,6 +43,7 @@ class TaskManager:
 
         try:
             data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            # Old JSON files may not have notes/category – dataclass defaults handle that
             self.tasks = [Task(**item) for item in data.get("tasks", [])]
             max_id = max((t.id for t in self.tasks), default=0)
             self._next_id = max_id + 1
@@ -58,40 +64,93 @@ class TaskManager:
                 return task
         return None
 
+    # ---------- Summary ----------
+    def get_summary(self) -> dict:
+        today = date.today()
+        total = len(self.tasks)
+        completed = sum(1 for t in self.tasks if t.is_done)
+        active = total - completed
+
+        overdue = 0
+        due_today = 0
+        for t in self.tasks:
+            if not t.due_date or t.is_done:
+                continue
+            try:
+                d = datetime.strptime(t.due_date, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if d < today:
+                overdue += 1
+            elif d == today:
+                due_today += 1
+
+        return {
+            "total": total,
+            "completed": completed,
+            "active": active,
+            "overdue": overdue,
+            "due_today": due_today,
+        }
+
     # ---------- App actions ----------
-    def add_task(self, title: str, due_date_iso: Optional[str], priority: str) -> None:
-        task = Task(id=self._next_id, title=title, due_date=due_date_iso, priority=priority)
+    def add_task(
+        self,
+        title: str,
+        due_date_iso: Optional[str],
+        priority: str,
+        notes: Optional[str],
+        category: Optional[str],
+    ) -> None:
+        task = Task(
+            id=self._next_id,
+            title=title,
+            due_date=due_date_iso,
+            priority=priority,
+            notes=notes or None,
+            category=category or None,
+        )
         self.tasks.append(task)
         self._next_id += 1
         self.save()
 
         priority_label = priority.capitalize()
+        parts = [
+            f"[green]✔ Added task #{task.id}[/]: [bold]{task.title}[/]",
+            f"(Priority: [bold]{priority_label}[/]",
+        ]
         if due_date_iso:
-            console.print(
-                f"[green]✔ Added task #{task.id}[/]: [bold]{task.title}[/] "
-                f"(Priority: [bold]{priority_label}[/], due {due_date_iso})"
-            )
-        else:
-            console.print(
-                f"[green]✔ Added task #{task.id}[/]: [bold]{task.title}[/] "
-                f"(Priority: [bold]{priority_label}[/])"
-            )
+            parts.append(f"due {due_date_iso}")
+        if category:
+            parts.append(f"category {category}")
+        parts.append(")")
+        console.print(" ".join(parts))
 
-    def list_tasks(self) -> None:
-        if not self.tasks:
-            console.print("[cyan]No tasks yet.[/cyan]")
+    def list_tasks(
+        self,
+        tasks: Optional[List[Task]] = None,
+        title: str = "Your Tasks",
+    ) -> None:
+        """
+        Render tasks in a table. If `tasks` is None, show all tasks.
+        """
+        if tasks is None:
+            tasks = self.tasks
+
+        if not tasks:
+            console.print("[cyan]No tasks to show for this view.[/cyan]")
             return
 
         today = date.today()
         priority_order = {"high": 0, "medium": 1, "low": 2}
 
         sorted_tasks = sorted(
-            self.tasks,
+            tasks,
             key=lambda t: (priority_order.get(t.priority, 1), t.id)
         )
 
         table = Table(
-            title="Your Tasks",
+            title=title,
             box=box.ROUNDED,
             show_lines=True,
         )
@@ -100,35 +159,57 @@ class TaskManager:
         table.add_column("Status", style="cyan", justify="center")
         table.add_column("Priority", style="magenta", justify="center")
         table.add_column("Due", style="yellow", justify="center")
-        table.add_column("Notes", style="red")
+        table.add_column("Category", style="cyan", justify="center")
+        table.add_column("Notes / Flags", style="red")
 
         for task in sorted_tasks:
-            # Status
+            # Status with emoji
             if task.is_done:
                 status_text = "[green]✅ Done[/green]"
             else:
                 status_text = "[yellow]⏳ Active[/yellow]"
 
-            # Priority
+            # Priority with emoji
             if task.priority == "high":
-                priority_text = "[bold red]HIGH[/bold red]"
+                priority_text = "[bold red]🔥 HIGH[/bold red]"
             elif task.priority == "low":
-                priority_text = "[blue]LOW[/blue]"
+                priority_text = "[blue]🟦 LOW[/blue]"
             else:
-                priority_text = "[yellow]MEDIUM[/yellow]"
+                priority_text = "[yellow]⚡ MEDIUM[/yellow]"
 
-            # Due / overdue
+            # Due / flags (overdue / today)
             due_text = ""
-            notes_text = ""
+            flags: List[str] = []
             if task.due_date:
                 due_text = task.due_date
                 try:
                     due = datetime.strptime(task.due_date, "%Y-%m-%d").date()
-                    overdue = (not task.is_done) and due < today
-                    if overdue:
-                        notes_text = "[bold red]OVERDUE[/bold red]"
+                    if not task.is_done:
+                        if due < today:
+                            flags.append("[bold red]⚠ OVERDUE[/bold red]")
+                        elif due == today:
+                            flags.append("[bold magenta]📅 Today[/bold magenta]")
                 except ValueError:
-                    notes_text = "[red]Invalid date[/red]"
+                    flags.append("[red]Invalid date[/red]")
+
+            # Category
+            category_text = ""
+            if task.category:
+                category_text = f"[cyan]{escape(task.category)}[/cyan]"
+
+            # User notes
+            note_text = ""
+            if task.notes:
+                safe = escape(task.notes)
+                note_text = f"[white]{safe}[/white]"
+
+            # Combine flags + notes
+            if flags and note_text:
+                notes_cell = " | ".join(flags + [note_text])
+            elif flags:
+                notes_cell = " | ".join(flags)
+            else:
+                notes_cell = note_text
 
             table.add_row(
                 str(task.id),
@@ -136,7 +217,8 @@ class TaskManager:
                 status_text,
                 priority_text,
                 due_text,
-                notes_text,
+                category_text,
+                notes_cell,
             )
 
         console.print()
@@ -202,6 +284,41 @@ class TaskManager:
             f"[green]✔ Updated priority for task #{task.id} to:[/] [bold]{label}[/bold]"
         )
 
+    def update_notes(self, task_id: int, new_notes: Optional[str]) -> None:
+        task = self._find_task(task_id)
+        if task is None:
+            console.print(f"[red]No task found with id {task_id}.[/red]")
+            return
+
+        task.notes = new_notes or None
+        self.save()
+        if task.notes:
+            console.print(
+                f"[green]✔ Updated notes for task #{task.id}.[/green]"
+            )
+        else:
+            console.print(
+                f"[yellow]Notes cleared for task #{task.id}.[/yellow]"
+            )
+
+    def update_category(self, task_id: int, new_category: Optional[str]) -> None:
+        task = self._find_task(task_id)
+        if task is None:
+            console.print(f"[red]No task found with id {task_id}.[/red]")
+            return
+
+        task.category = new_category or None
+        self.save()
+        if task.category:
+            console.print(
+                f"[green]✔ Updated category for task #{task.id} to:[/] "
+                f"[cyan]{escape(task.category)}[/cyan]"
+            )
+        else:
+            console.print(
+                f"[yellow]Category cleared for task #{task.id}.[/yellow]"
+            )
+
 
 # ---------- Helper functions ----------
 
@@ -233,7 +350,11 @@ def prompt_for_priority() -> str:
     Returns one of: 'low', 'medium', 'high'.
     """
     while True:
-        console.print("Priority: [blue]1) Low[/blue]  [yellow]2) Medium[/yellow]  [red]3) High[/red]")
+        console.print(
+            "Priority: [blue]1) 🟦 Low[/blue]  "
+            "[yellow]2) ⚡ Medium[/yellow]  "
+            "[red]3) 🔥 High[/red]"
+        )
         choice = Prompt.ask(
             "Choose priority (1-3, default 2)",
             default="2",
@@ -256,7 +377,11 @@ def prompt_for_priority_edit(current: str) -> Optional[str]:
     """
     current_label = current.capitalize()
     console.print(f"Current priority: [bold]{current_label}[/bold]")
-    console.print("New priority: [blue]1) Low[/blue]  [yellow]2) Medium[/yellow]  [red]3) High[/red]")
+    console.print(
+        "New priority: [blue]1) 🟦 Low[/blue]  "
+        "[yellow]2) ⚡ Medium[/yellow]  "
+        "[red]3) 🔥 High[/red]"
+    )
     choice = Prompt.ask(
         "Choose new priority (1-3, or Enter to keep)",
         default="",
@@ -275,11 +400,175 @@ def prompt_for_priority_edit(current: str) -> Optional[str]:
         return None
 
 
+def show_filter_menu(manager: TaskManager) -> None:
+    """
+    Display filter options and show a filtered task view.
+    """
+    console.print()
+    console.print(Panel.fit("Filter tasks", border_style="magenta"))
+
+    console.print("[bold white]1.[/] All tasks")
+    console.print("[bold white]2.[/] Active only (⏳)")
+    console.print("[bold white]3.[/] Completed only (✅)")
+    console.print("[bold white]4.[/] Overdue (⚠)")
+    console.print("[bold white]5.[/] Due today (📅)")
+    console.print("[bold white]6.[/] High priority only (🔥)")
+    console.print("[bold white]7.[/] By category (tag)")
+    console.print("[bold white]8.[/] Back")
+
+    choice = Prompt.ask(
+        "\nChoose a filter (1-8)",
+        default="8",
+    ).strip()
+
+    today = date.today()
+    tasks = manager.tasks
+
+    if choice == "1":
+        manager.list_tasks()
+
+    elif choice == "2":
+        filtered = [t for t in tasks if not t.is_done]
+        manager.list_tasks(filtered, title="Active Tasks")
+
+    elif choice == "3":
+        filtered = [t for t in tasks if t.is_done]
+        manager.list_tasks(filtered, title="Completed Tasks")
+
+    elif choice == "4":
+        filtered: List[Task] = []
+        for t in tasks:
+            if t.is_done or not t.due_date:
+                continue
+            try:
+                d = datetime.strptime(t.due_date, "%Y-%m-%d").date()
+                if d < today:
+                    filtered.append(t)
+            except ValueError:
+                continue
+        manager.list_tasks(filtered, title="Overdue Tasks")
+
+    elif choice == "5":
+        filtered = []
+        for t in tasks:
+            if t.is_done or not t.due_date:
+                continue
+            try:
+                d = datetime.strptime(t.due_date, "%Y-%m-%d").date()
+                if d == today:
+                    filtered.append(t)
+            except ValueError:
+                continue
+        manager.list_tasks(filtered, title="Tasks Due Today")
+
+    elif choice == "6":
+        filtered = [t for t in tasks if t.priority == "high"]
+        manager.list_tasks(filtered, title="High Priority Tasks (🔥)")
+
+    elif choice == "7":
+        raw = Prompt.ask(
+            "Category name to filter by (case-insensitive, blank to cancel)",
+            default="",
+            show_default=False,
+        ).strip()
+        if not raw:
+            console.print("[yellow]Category filter cancelled.[/yellow]")
+            return
+        lowered = raw.lower()
+        filtered = [
+            t for t in tasks
+            if (t.category or "").lower() == lowered
+        ]
+        manager.list_tasks(
+            filtered,
+            title=f"Tasks in category: {escape(raw)}",
+        )
+
+    elif choice == "8":
+        console.print("[yellow]Filter cancelled.[/yellow]")
+
+    else:
+        console.print("[red]Invalid filter choice.[/red]")
+
+
+def search_tasks(tasks: List[Task], query: str) -> List[Task]:
+    """
+    Return tasks whose title, notes, or category contain the query
+    (case-insensitive). If query is a pure integer, also match id.
+    """
+    query = query.strip()
+    if not query:
+        return []
+
+    lowered = query.lower()
+    matches: List[Task] = []
+
+    id_query: Optional[int] = None
+    if query.isdigit():
+        id_query = int(query)
+
+    for task in tasks:
+        in_title = lowered in task.title.lower()
+        in_notes = lowered in (task.notes or "").lower()
+        in_category = lowered in (task.category or "").lower()
+        id_match = id_query is not None and task.id == id_query
+
+        if in_title or in_notes or in_category or id_match:
+            matches.append(task)
+
+    return matches
+
+
+def show_search_menu(manager: TaskManager) -> None:
+    """
+    Prompt for a search query and show matching tasks.
+    """
+    console.print()
+    console.print(Panel.fit("🔎 Search Tasks", border_style="cyan"))
+
+    query = Prompt.ask(
+        "Enter search text (in title/notes/category or task ID, blank to cancel)",
+        default="",
+        show_default=False,
+    ).strip()
+
+    if not query:
+        console.print("[yellow]Search cancelled.[/yellow]")
+        return
+
+    results = search_tasks(manager.tasks, query)
+
+    if not results:
+        console.print(
+            f"[yellow]No tasks found matching[/yellow] [bold]{escape(query)}[/bold]."
+        )
+        return
+
+    title = f"Search results for: {escape(query)} ({len(results)} task(s))"
+    manager.list_tasks(results, title=title)
+
+
 def main() -> None:
     manager = TaskManager()
 
     while True:
         console.print()
+
+        # Summary dashboard
+        summary = manager.get_summary()
+        summary_text = (
+            f"[bold white]📊 Summary[/bold white]\n"
+            f"Total tasks: [cyan]{summary['total']}[/cyan]\n"
+            f"Completed:  [green]✅ {summary['completed']}[/green]\n"
+            f"Active:     [yellow]⏳ {summary['active']}[/yellow]\n"
+            f"Overdue:    [red]⚠ {summary['overdue']}[/red]\n"
+            f"Due today:  [magenta]📅 {summary['due_today']}[/magenta]"
+        )
+        console.print(
+            Panel.fit(summary_text, border_style="green", title="Overview")
+        )
+
+        # Main menu panel
         console.print(
             Panel.fit(
                 "[bold cyan]Task Manager[/bold cyan]\n"
@@ -293,10 +582,12 @@ def main() -> None:
         console.print("[bold white]3.[/] Complete task")
         console.print("[bold white]4.[/] Delete task")
         console.print("[bold white]5.[/] Edit task")
-        console.print("[bold white]6.[/] Quit")
+        console.print("[bold white]6.[/] Filter tasks")
+        console.print("[bold white]7.[/] Search tasks")
+        console.print("[bold white]8.[/] Quit")
 
         choice = Prompt.ask(
-            "\nChoose an option (1-6)",
+            "\nChoose an option (1-8)",
             default="1",
         ).strip()
 
@@ -308,7 +599,19 @@ def main() -> None:
             if title:
                 due_date_iso = prompt_for_due_date()
                 priority = prompt_for_priority()
-                manager.add_task(title, due_date_iso, priority)
+                category_raw = Prompt.ask(
+                    "Category (optional, e.g. Work, Personal, School)",
+                    default="",
+                    show_default=False,
+                ).strip()
+                category = category_raw or None
+                notes_raw = Prompt.ask(
+                    "Notes (optional, leave blank for none)",
+                    default="",
+                    show_default=False,
+                ).strip()
+                notes = notes_raw or None
+                manager.add_task(title, due_date_iso, priority, notes, category)
             else:
                 console.print("[red]Title cannot be empty.[/red]")
 
@@ -345,7 +648,9 @@ def main() -> None:
                     f"[bold]Editing task #{task.id}[/bold]\n"
                     f"[cyan]{task.title}[/cyan]\n\n"
                     f"Current due date: [yellow]{task.due_date or 'None'}[/yellow]\n"
-                    f"Current priority: [magenta]{current_priority_label}[/magenta]",
+                    f"Current priority: [magenta]{current_priority_label}[/magenta]\n"
+                    f"Current category: [cyan]{escape(task.category) if task.category else 'None'}[/cyan]\n"
+                    f"Current notes: [white]{escape(task.notes) if task.notes else 'None'}[/white]",
                     border_style="cyan",
                 )
             )
@@ -353,9 +658,11 @@ def main() -> None:
             console.print("1. Title")
             console.print("2. Due date")
             console.print("3. Priority")
-            console.print("4. Cancel")
+            console.print("4. Notes")
+            console.print("5. Category")
+            console.print("6. Cancel")
 
-            sub = Prompt.ask("Choose an option (1-4)", default="4").strip()
+            sub = Prompt.ask("Choose an option (1-6)", default="6").strip()
             if sub == "1":
                 new_title = Prompt.ask("New title (leave blank to cancel)").strip()
                 if new_title:
@@ -391,16 +698,38 @@ def main() -> None:
                     manager.update_priority(task_id, new_priority)
 
             elif sub == "4":
+                new_notes = Prompt.ask(
+                    "New notes (leave blank to clear)",
+                    default="",
+                    show_default=False,
+                ).strip()
+                manager.update_notes(task_id, new_notes)
+
+            elif sub == "5":
+                new_category = Prompt.ask(
+                    "New category (leave blank to clear)",
+                    default="",
+                    show_default=False,
+                ).strip()
+                manager.update_category(task_id, new_category)
+
+            elif sub == "6":
                 console.print("[yellow]Edit cancelled.[/yellow]")
             else:
                 console.print("[red]Invalid choice. Edit cancelled.[/red]")
 
         elif choice == "6":
+            show_filter_menu(manager)
+
+        elif choice == "7":
+            show_search_menu(manager)
+
+        elif choice == "8":
             console.print("[cyan]Goodbye![/cyan]")
             break
 
         else:
-            console.print("[red]Invalid choice. Please pick 1-6.[/red]")
+            console.print("[red]Invalid choice. Please pick 1-8.[/red]")
 
 
 if __name__ == "__main__":
