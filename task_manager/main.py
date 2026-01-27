@@ -1,4 +1,5 @@
 import json
+import csv
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -548,6 +549,204 @@ def show_search_menu(manager: TaskManager) -> None:
     manager.list_tasks(results, title=title)
 
 
+# ---------- Export / Import ----------
+
+def export_to_json(manager: TaskManager) -> None:
+    if not manager.tasks:
+        console.print("[yellow]No tasks to export.[/yellow]")
+        return
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"tasks_export_{stamp}.json"
+    path = Path(filename)
+    data = {"tasks": [asdict(t) for t in manager.tasks]}
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    console.print(f"[green]✔ Exported tasks to JSON:[/] [bold]{filename}[/bold]")
+
+
+def export_to_csv(manager: TaskManager) -> None:
+    if not manager.tasks:
+        console.print("[yellow]No tasks to export.[/yellow]")
+        return
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"tasks_export_{stamp}.csv"
+    path = Path(filename)
+
+    fieldnames = [
+        "id",
+        "title",
+        "is_done",
+        "due_date",
+        "priority",
+        "category",
+        "notes",
+    ]
+
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for t in manager.tasks:
+            writer.writerow(
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "is_done": t.is_done,
+                    "due_date": t.due_date or "",
+                    "priority": t.priority,
+                    "category": t.category or "",
+                    "notes": t.notes or "",
+                }
+            )
+
+    console.print(f"[green]✔ Exported tasks to CSV:[/] [bold]{filename}[/bold]")
+
+
+def export_to_text(manager: TaskManager) -> None:
+    if not manager.tasks:
+        console.print("[yellow]No tasks to export.[/yellow]")
+        return
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"tasks_export_{stamp}.txt"
+    path = Path(filename)
+
+    lines: List[str] = []
+    summary = manager.get_summary()
+    lines.append("Task Manager Export")
+    lines.append("===================")
+    lines.append(f"Total tasks: {summary['total']}")
+    lines.append(f"Completed : {summary['completed']}")
+    lines.append(f"Active    : {summary['active']}")
+    lines.append(f"Overdue   : {summary['overdue']}")
+    lines.append(f"Due today : {summary['due_today']}")
+    lines.append("")
+    lines.append("Tasks:")
+    lines.append("------")
+
+    today = date.today()
+
+    for t in manager.tasks:
+        status = "Done" if t.is_done else "Active"
+        due = t.due_date or "None"
+        cat = t.category or "None"
+        flags: List[str] = []
+        if t.due_date and not t.is_done:
+            try:
+                d = datetime.strptime(t.due_date, "%Y-%m-%d").date()
+                if d < today:
+                    flags.append("OVERDUE")
+                elif d == today:
+                    flags.append("TODAY")
+            except ValueError:
+                flags.append("INVALID_DATE")
+
+        flag_str = f" [{' | '.join(flags)}]" if flags else ""
+        lines.append(
+            f"- (#{t.id}) [{status}] [Priority: {t.priority}] "
+            f"[Category: {cat}] [Due: {due}]{flag_str}"
+        )
+        if t.notes:
+            lines.append(f"    Notes: {t.notes}")
+        lines.append("")
+
+    path.write_text("\n".join(lines), encoding="utf-8")
+    console.print(f"[green]✔ Exported tasks to text file:[/] [bold]{filename}[/bold]")
+
+
+def import_from_json(manager: TaskManager) -> None:
+    console.print()
+    console.print(
+        "[bold]Import from JSON[/bold]\n"
+        "[dim]File must contain {'tasks': [...]} in the same structure as exports.[/dim]"
+    )
+
+    default_name = "tasks_import.json"
+    filename = Prompt.ask(
+        f"Enter JSON filename (default: {default_name}, blank to cancel)",
+        default="",
+        show_default=False,
+    ).strip()
+
+    if filename == "":
+        console.print("[yellow]Import cancelled.[/yellow]")
+        return
+
+    path = Path(filename)
+    if not path.exists():
+        console.print(f"[red]File not found:[/] {filename}")
+        return
+
+    try:
+        data_text = path.read_text(encoding="utf-8")
+        data = json.loads(data_text)
+    except Exception as e:
+        console.print(f"[red]Failed to read/parse JSON:[/] {e}")
+        return
+
+    # Support {"tasks": [...]} or just [...]
+    raw_tasks = data.get("tasks") if isinstance(data, dict) else data
+    if not isinstance(raw_tasks, list):
+        console.print("[red]Invalid JSON format: expected a list of tasks.[/red]")
+        return
+
+    imported: List[Task] = []
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            continue
+        try:
+            imported.append(Task(**item))
+        except TypeError:
+            # Skip tasks that don't match the Task fields
+            continue
+
+    if not imported:
+        console.print("[yellow]No valid tasks found to import.[/yellow]")
+        return
+
+    # Reassign IDs to avoid collisions and append
+    start_id = getattr(manager, "_next_id", 1)
+    for i, t in enumerate(imported, start=start_id):
+        t.id = i
+
+    manager.tasks.extend(imported)
+    manager._next_id = start_id + len(imported)
+    manager.save()
+
+    console.print(
+        f"[green]✔ Imported {len(imported)} task(s) from[/green] [bold]{filename}[/bold]"
+    )
+
+
+def show_export_import_menu(manager: TaskManager) -> None:
+    console.print()
+    console.print(Panel.fit("Export / Import", border_style="blue"))
+
+    console.print("[bold white]1.[/] Export to JSON (backup)")
+    console.print("[bold white]2.[/] Export to CSV")
+    console.print("[bold white]3.[/] Export to text file")
+    console.print("[bold white]4.[/] Import from JSON (append)")
+    console.print("[bold white]5.[/] Back")
+
+    choice = Prompt.ask(
+        "\nChoose an option (1-5)",
+        default="5",
+    ).strip()
+
+    if choice == "1":
+        export_to_json(manager)
+    elif choice == "2":
+        export_to_csv(manager)
+    elif choice == "3":
+        export_to_text(manager)
+    elif choice == "4":
+        import_from_json(manager)
+    elif choice == "5":
+        console.print("[yellow]Export/Import menu closed.[/yellow]")
+    else:
+        console.print("[red]Invalid choice.[/red]")
+
+
 def main() -> None:
     manager = TaskManager()
 
@@ -584,10 +783,11 @@ def main() -> None:
         console.print("[bold white]5.[/] Edit task")
         console.print("[bold white]6.[/] Filter tasks")
         console.print("[bold white]7.[/] Search tasks")
-        console.print("[bold white]8.[/] Quit")
+        console.print("[bold white]8.[/] Export / Import")
+        console.print("[bold white]9.[/] Quit")
 
         choice = Prompt.ask(
-            "\nChoose an option (1-8)",
+            "\nChoose an option (1-9)",
             default="1",
         ).strip()
 
@@ -725,11 +925,14 @@ def main() -> None:
             show_search_menu(manager)
 
         elif choice == "8":
+            show_export_import_menu(manager)
+
+        elif choice == "9":
             console.print("[cyan]Goodbye![/cyan]")
             break
 
         else:
-            console.print("[red]Invalid choice. Please pick 1-8.[/red]")
+            console.print("[red]Invalid choice. Please pick 1-9.[/red]")
 
 
 if __name__ == "__main__":
