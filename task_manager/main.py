@@ -4,12 +4,14 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import List, Optional
 
-from colorama import Fore, Style, init as colorama_init
+from rich.console import Console
+from rich.table import Table
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich import box
 
 DATA_FILE = Path("tasks.json")
-
-# Initialize colorama for Windows terminals
-colorama_init(autoreset=True)
+console = Console()
 
 
 @dataclass
@@ -40,7 +42,10 @@ class TaskManager:
             max_id = max((t.id for t in self.tasks), default=0)
             self._next_id = max_id + 1
         except Exception as e:
-            print(f"{Fore.YELLOW}Warning: could not load {DATA_FILE}. Starting fresh. ({e}){Style.RESET_ALL}")
+            console.print(
+                f"[yellow]Warning:[/] could not load {DATA_FILE}. "
+                f"Starting fresh. ({e})"
+            )
 
     def save(self) -> None:
         data = {"tasks": [asdict(t) for t in self.tasks]}
@@ -61,15 +66,20 @@ class TaskManager:
         self.save()
 
         priority_label = priority.capitalize()
-        msg = f"Added task #{task.id}: {task.title} (Priority: {priority_label}"
         if due_date_iso:
-            msg += f", due {due_date_iso}"
-        msg += ")"
-        print(Fore.GREEN + msg + Style.RESET_ALL)
+            console.print(
+                f"[green]✔ Added task #{task.id}[/]: [bold]{task.title}[/] "
+                f"(Priority: [bold]{priority_label}[/], due {due_date_iso})"
+            )
+        else:
+            console.print(
+                f"[green]✔ Added task #{task.id}[/]: [bold]{task.title}[/] "
+                f"(Priority: [bold]{priority_label}[/])"
+            )
 
     def list_tasks(self) -> None:
         if not self.tasks:
-            print(Fore.CYAN + "No tasks yet." + Style.RESET_ALL)
+            console.print("[cyan]No tasks yet.[/cyan]")
             return
 
         today = date.today()
@@ -80,98 +90,117 @@ class TaskManager:
             key=lambda t: (priority_order.get(t.priority, 1), t.id)
         )
 
-        print(Fore.CYAN + "\nYour tasks:" + Style.RESET_ALL)
+        table = Table(
+            title="Your Tasks",
+            box=box.ROUNDED,
+            show_lines=True,
+        )
+        table.add_column("ID", style="bold white", justify="center")
+        table.add_column("Title", style="bold")
+        table.add_column("Status", style="cyan", justify="center")
+        table.add_column("Priority", style="magenta", justify="center")
+        table.add_column("Due", style="yellow", justify="center")
+        table.add_column("Notes", style="red")
+
         for task in sorted_tasks:
-            status = "[x]" if task.is_done else "[ ]"
-            priority_label = task.priority.capitalize()
-
-            # Colors
-            status_color = Fore.GREEN if task.is_done else Fore.YELLOW
-            if task.priority == "high":
-                priority_color = Fore.RED
-            elif task.priority == "low":
-                priority_color = Fore.BLUE
+            # Status
+            if task.is_done:
+                status_text = "[green]✅ Done[/green]"
             else:
-                priority_color = Fore.YELLOW
+                status_text = "[yellow]⏳ Active[/yellow]"
 
-            line = f"{status} {task.id}: {task.title} (Priority: {priority_label}"
-            overdue_text = ""
+            # Priority
+            if task.priority == "high":
+                priority_text = "[bold red]HIGH[/bold red]"
+            elif task.priority == "low":
+                priority_text = "[blue]LOW[/blue]"
+            else:
+                priority_text = "[yellow]MEDIUM[/yellow]"
 
+            # Due / overdue
+            due_text = ""
+            notes_text = ""
             if task.due_date:
+                due_text = task.due_date
                 try:
                     due = datetime.strptime(task.due_date, "%Y-%m-%d").date()
                     overdue = (not task.is_done) and due < today
-                    line += f", due {task.due_date}"
                     if overdue:
-                        overdue_text = " - OVERDUE"
+                        notes_text = "[bold red]OVERDUE[/bold red]"
                 except ValueError:
-                    line += f", due {task.due_date}"
+                    notes_text = "[red]Invalid date[/red]"
 
-            line += overdue_text + ")"
+            table.add_row(
+                str(task.id),
+                task.title,
+                status_text,
+                priority_text,
+                due_text,
+                notes_text,
+            )
 
-            if overdue_text:
-                print(Fore.RED + status + " " + line[len(status) + 1:] + Style.RESET_ALL)
-            else:
-                print(
-                    status_color + status + Style.RESET_ALL
-                    + " "
-                    + priority_color + line[len(status) + 1:] + Style.RESET_ALL
-                )
-        print()
+        console.print()
+        console.print(table)
+        console.print()
 
     def complete_task(self, task_id: int) -> None:
         task = self._find_task(task_id)
         if task is None:
-            print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+            console.print(f"[red]No task found with id {task_id}.[/red]")
             return
 
         task.is_done = True
         self.save()
-        print(Fore.GREEN + f"Marked task #{task.id} as done." + Style.RESET_ALL)
+        console.print(f"[green]✔ Marked task #{task.id} as done.[/green]")
 
     def delete_task(self, task_id: int) -> None:
         for i, task in enumerate(self.tasks):
             if task.id == task_id:
                 del self.tasks[i]
                 self.save()
-                print(Fore.GREEN + f"Deleted task #{task.id}." + Style.RESET_ALL)
+                console.print(f"[green]✔ Deleted task #{task.id}.[/green]")
                 return
-        print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+        console.print(f"[red]No task found with id {task_id}.[/red]")
 
-    # ---- New: editing fields ----
     def update_title(self, task_id: int, new_title: str) -> None:
         task = self._find_task(task_id)
         if task is None:
-            print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+            console.print(f"[red]No task found with id {task_id}.[/red]")
             return
 
         task.title = new_title
         self.save()
-        print(Fore.GREEN + f"Updated title of task #{task.id} to: {new_title}" + Style.RESET_ALL)
+        console.print(
+            f"[green]✔ Updated title of task #{task.id} to:[/] [bold]{new_title}[/bold]"
+        )
 
     def update_due_date(self, task_id: int, new_due_date: Optional[str]) -> None:
         task = self._find_task(task_id)
         if task is None:
-            print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+            console.print(f"[red]No task found with id {task_id}.[/red]")
             return
 
         task.due_date = new_due_date
         self.save()
         if new_due_date is None:
-            print(Fore.GREEN + f"Cleared due date for task #{task.id}." + Style.RESET_ALL)
+            console.print(f"[green]✔ Cleared due date for task #{task.id}.[/green]")
         else:
-            print(Fore.GREEN + f"Updated due date for task #{task.id} to: {new_due_date}" + Style.RESET_ALL)
+            console.print(
+                f"[green]✔ Updated due date for task #{task.id} to:[/] [yellow]{new_due_date}[/yellow]"
+            )
 
     def update_priority(self, task_id: int, new_priority: str) -> None:
         task = self._find_task(task_id)
         if task is None:
-            print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+            console.print(f"[red]No task found with id {task_id}.[/red]")
             return
 
         task.priority = new_priority
         self.save()
         label = new_priority.capitalize()
-        print(Fore.GREEN + f"Updated priority for task #{task.id} to: {label}" + Style.RESET_ALL)
+        console.print(
+            f"[green]✔ Updated priority for task #{task.id} to:[/] [bold]{label}[/bold]"
+        )
 
 
 # ---------- Helper functions ----------
@@ -182,14 +211,20 @@ def prompt_for_due_date() -> Optional[str]:
     Returns an ISO string or None if left blank.
     """
     while True:
-        raw = input("Due date (YYYY-MM-DD, leave blank for none): ").strip()
+        raw = Prompt.ask(
+            "Due date ([bold]YYYY-MM-DD[/], leave blank for none)",
+            default="",
+            show_default=False,
+        ).strip()
         if raw == "":
             return None
         try:
             parsed = datetime.strptime(raw, "%Y-%m-%d").date()
             return parsed.isoformat()
         except ValueError:
-            print(Fore.RED + "Invalid date format. Use YYYY-MM-DD, e.g. 2026-01-19." + Style.RESET_ALL)
+            console.print(
+                "[red]Invalid date format.[/] Use [bold]YYYY-MM-DD[/], e.g. 2026-01-19."
+            )
 
 
 def prompt_for_priority() -> str:
@@ -198,8 +233,11 @@ def prompt_for_priority() -> str:
     Returns one of: 'low', 'medium', 'high'.
     """
     while True:
-        print("Priority: 1) Low  2) Medium  3) High")
-        choice = input("Choose priority (1-3, default 2): ").strip()
+        console.print("Priority: [blue]1) Low[/blue]  [yellow]2) Medium[/yellow]  [red]3) High[/red]")
+        choice = Prompt.ask(
+            "Choose priority (1-3, default 2)",
+            default="2",
+        ).strip()
         if choice == "" or choice == "2":
             return "medium"
         elif choice == "1":
@@ -207,7 +245,7 @@ def prompt_for_priority() -> str:
         elif choice == "3":
             return "high"
         else:
-            print(Fore.RED + "Invalid choice. Please enter 1, 2, or 3 (or Enter for Medium)." + Style.RESET_ALL)
+            console.print("[red]Invalid choice.[/] Please enter 1, 2, or 3.")
 
 
 def prompt_for_priority_edit(current: str) -> Optional[str]:
@@ -217,9 +255,13 @@ def prompt_for_priority_edit(current: str) -> Optional[str]:
     - None to keep current
     """
     current_label = current.capitalize()
-    print(f"Current priority: {current_label}")
-    print("New priority: 1) Low  2) Medium  3) High  (Enter to keep current)")
-    choice = input("Choose new priority (1-3, or Enter to keep): ").strip()
+    console.print(f"Current priority: [bold]{current_label}[/bold]")
+    console.print("New priority: [blue]1) Low[/blue]  [yellow]2) Medium[/yellow]  [red]3) High[/red]")
+    choice = Prompt.ask(
+        "Choose new priority (1-3, or Enter to keep)",
+        default="",
+        show_default=False,
+    ).strip()
     if choice == "":
         return None
     elif choice == "1":
@@ -229,7 +271,7 @@ def prompt_for_priority_edit(current: str) -> Optional[str]:
     elif choice == "3":
         return "high"
     else:
-        print(Fore.RED + "Invalid choice. Keeping current priority." + Style.RESET_ALL)
+        console.print("[red]Invalid choice. Keeping current priority.[/red]")
         return None
 
 
@@ -237,82 +279,99 @@ def main() -> None:
     manager = TaskManager()
 
     while True:
-        print(Fore.CYAN + "\n=== Task Manager ===" + Style.RESET_ALL)
-        print("1. List tasks")
-        print("2. Add task")
-        print("3. Complete task")
-        print("4. Delete task")
-        print("5. Edit task")
-        print("6. Quit")
+        console.print()
+        console.print(
+            Panel.fit(
+                "[bold cyan]Task Manager[/bold cyan]\n"
+                "[dim]A simple CLI to manage your tasks[/dim]",
+                border_style="cyan",
+            )
+        )
 
-        choice = input("Choose an option (1-6): ").strip()
+        console.print("[bold white]1.[/] List tasks")
+        console.print("[bold white]2.[/] Add task")
+        console.print("[bold white]3.[/] Complete task")
+        console.print("[bold white]4.[/] Delete task")
+        console.print("[bold white]5.[/] Edit task")
+        console.print("[bold white]6.[/] Quit")
+
+        choice = Prompt.ask(
+            "\nChoose an option (1-6)",
+            default="1",
+        ).strip()
 
         if choice == "1":
             manager.list_tasks()
 
         elif choice == "2":
-            title = input("Task title: ").strip()
+            title = Prompt.ask("Task title").strip()
             if title:
                 due_date_iso = prompt_for_due_date()
                 priority = prompt_for_priority()
                 manager.add_task(title, due_date_iso, priority)
             else:
-                print(Fore.RED + "Title cannot be empty." + Style.RESET_ALL)
+                console.print("[red]Title cannot be empty.[/red]")
 
         elif choice == "3":
-            task_id_str = input("Task id to complete: ").strip()
+            task_id_str = Prompt.ask("Task id to complete").strip()
             if task_id_str.isdigit():
                 manager.complete_task(int(task_id_str))
             else:
-                print(Fore.RED + "Please enter a valid number." + Style.RESET_ALL)
+                console.print("[red]Please enter a valid number.[/red]")
 
         elif choice == "4":
-            task_id_str = input("Task id to delete: ").strip()
+            task_id_str = Prompt.ask("Task id to delete").strip()
             if task_id_str.isdigit():
                 manager.delete_task(int(task_id_str))
             else:
-                print(Fore.RED + "Please enter a valid number." + Style.RESET_ALL)
+                console.print("[red]Please enter a valid number.[/red]")
 
         elif choice == "5":
-            task_id_str = input("Task id to edit: ").strip()
+            task_id_str = Prompt.ask("Task id to edit").strip()
             if not task_id_str.isdigit():
-                print(Fore.RED + "Please enter a valid number." + Style.RESET_ALL)
+                console.print("[red]Please enter a valid number.[/red]")
                 continue
 
             task_id = int(task_id_str)
             task = manager._find_task(task_id)
             if task is None:
-                print(Fore.RED + f"No task found with id {task_id}." + Style.RESET_ALL)
+                console.print(f"[red]No task found with id {task_id}.[/red]")
                 continue
 
-            # Show current info
             current_priority_label = task.priority.capitalize()
-            print(Fore.CYAN + f"\nEditing task #{task.id}: {task.title}" + Style.RESET_ALL)
-            print(f"Current due date: {task.due_date or 'None'}")
-            print(f"Current priority: {current_priority_label}")
-            print("What do you want to edit?")
-            print("1. Title")
-            print("2. Due date")
-            print("3. Priority")
-            print("4. Cancel")
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold]Editing task #{task.id}[/bold]\n"
+                    f"[cyan]{task.title}[/cyan]\n\n"
+                    f"Current due date: [yellow]{task.due_date or 'None'}[/yellow]\n"
+                    f"Current priority: [magenta]{current_priority_label}[/magenta]",
+                    border_style="cyan",
+                )
+            )
 
-            sub = input("Choose an option (1-4): ").strip()
+            console.print("1. Title")
+            console.print("2. Due date")
+            console.print("3. Priority")
+            console.print("4. Cancel")
+
+            sub = Prompt.ask("Choose an option (1-4)", default="4").strip()
             if sub == "1":
-                new_title = input("New title (leave blank to cancel): ").strip()
+                new_title = Prompt.ask("New title (leave blank to cancel)").strip()
                 if new_title:
                     manager.update_title(task_id, new_title)
                 else:
-                    print(Fore.YELLOW + "Title unchanged." + Style.RESET_ALL)
+                    console.print("[yellow]Title unchanged.[/yellow]")
 
             elif sub == "2":
                 prompt = (
                     f"New due date (YYYY-MM-DD). "
-                    f"Leave blank to keep current, '-' to clear. "
-                    f"(Current: {task.due_date or 'None'}): "
+                    f"Leave blank to keep current, '-' to clear "
+                    f"(Current: {task.due_date or 'None'})"
                 )
-                raw = input(prompt).strip()
+                raw = Prompt.ask(prompt, default="", show_default=False).strip()
                 if raw == "":
-                    print(Fore.YELLOW + "Due date unchanged." + Style.RESET_ALL)
+                    console.print("[yellow]Due date unchanged.[/yellow]")
                 elif raw == "-":
                     manager.update_due_date(task_id, None)
                 else:
@@ -320,26 +379,28 @@ def main() -> None:
                         parsed = datetime.strptime(raw, "%Y-%m-%d").date()
                         manager.update_due_date(task_id, parsed.isoformat())
                     except ValueError:
-                        print(Fore.RED + "Invalid date format. Due date unchanged." + Style.RESET_ALL)
+                        console.print(
+                            "[red]Invalid date format. Due date unchanged.[/red]"
+                        )
 
             elif sub == "3":
                 new_priority = prompt_for_priority_edit(task.priority)
                 if new_priority is None:
-                    print(Fore.YELLOW + "Priority unchanged." + Style.RESET_ALL)
+                    console.print("[yellow]Priority unchanged.[/yellow]")
                 else:
                     manager.update_priority(task_id, new_priority)
 
             elif sub == "4":
-                print(Fore.YELLOW + "Edit cancelled." + Style.RESET_ALL)
+                console.print("[yellow]Edit cancelled.[/yellow]")
             else:
-                print(Fore.RED + "Invalid choice. Edit cancelled." + Style.RESET_ALL)
+                console.print("[red]Invalid choice. Edit cancelled.[/red]")
 
         elif choice == "6":
-            print(Fore.CYAN + "Goodbye!" + Style.RESET_ALL)
+            console.print("[cyan]Goodbye![/cyan]")
             break
 
         else:
-            print(Fore.RED + "Invalid choice. Please pick 1-6." + Style.RESET_ALL)
+            console.print("[red]Invalid choice. Please pick 1-6.[/red]")
 
 
 if __name__ == "__main__":
